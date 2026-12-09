@@ -1,0 +1,110 @@
+name: seal-build
+
+# Authored for the sealed build: upstream k8s.io/client-go (the published
+# staging mirror of kubernetes/kubernetes) ships no GitHub Actions CI.
+# Mirrors kubernetes' own unit-test runner (hack/make-rules/test.sh, which
+# runs `go test -race` by default) and packs the module zip the way the Go
+# proxy does (golang.org/x/mod/zip.CreateFromDir).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional go test -run selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  GOTOOLCHAIN: local
+  VERSION: v0.34.1
+
+jobs:
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.6"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Build module zip
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/src"
+          mkdir -p "$SRC" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/helper"
+          tar --exclude=.git -cf - . | tar -xf - -C "$SRC"
+          # This workflow is a build harness, not part of the published module.
+          rm -f "$SRC/.github/workflows/seal-build.yml"
+          rmdir "$SRC/.github/workflows"
+          cd "$RUNNER_TEMP/helper"
+          go mod init sealzip
+          go get golang.org/x/mod@v0.24.0
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	f, err := os.Create(os.Args[3])
+          	if err != nil {
+          		panic(err)
+          	}
+          	defer f.Close()
+          	mv := module.Version{Path: "k8s.io/client-go", Version: os.Args[2]}
+          	if err := zip.CreateFromDir(f, mv, os.Args[1]); err != nil {
+          		panic(err)
+          	}
+          }
+          EOF
+          go run . "$SRC" "$VERSION" "$RUNNER_TEMP/dist/$VERSION.zip"
+          unzip -l "$RUNNER_TEMP/dist/$VERSION.zip" | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/dist/v0.34.1.zip
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.6"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Unit tests (go test -race)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -uo pipefail
+          RUN_ARGS=()
+          if [ -n "$TEST_FILTER" ]; then
+            RUN_ARGS=(-run "$TEST_FILTER")
+          fi
+          set +e
+          go test -race -v -count=1 -timeout=40m "${RUN_ARGS[@]}" ./... > "$RUNNER_TEMP/test.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/test.log"
+          echo "================ TEST SUMMARY ================"
+          awk '/^--- PASS/{n++} END{print "tests passed: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^--- FAIL/{n++} END{print "tests failed: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^--- SKIP/{n++} END{print "tests skipped: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^ok[ \t]/{n++} END{print "packages ok: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^FAIL[ \t]/{n++} END{print "packages failed: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/WARNING: DATA RACE/{n++} END{print "data races: " n+0}' "$RUNNER_TEMP/test.log"
+          echo "Skipped tests (name and reason):"
+          awk '/^[ \t]*--- SKIP/{print; getline; print}' "$RUNNER_TEMP/test.log"
+          echo "go test exit code: $rc"
+          exit $rc
